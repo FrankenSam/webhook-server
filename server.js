@@ -1,56 +1,81 @@
+// server.js — ultra-verbose test webhook (no POST rejections)
 const express = require("express");
-const crypto = require("crypto");
-
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "dev-verify-token";
-const APP_SECRET = process.env.APP_SECRET; // optional: for X-Hub-Signature-256 verification
-
 const app = express();
 
-// keep raw body for signature verification
-app.use(express.json({
-  verify: (req, res, buf) => { req.rawBody = buf; }
-}));
+// === CONFIG ===
+// Keep VERIFY_TOKEN for Meta's GET verification only
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "dev-verify-token";
 
-function validSig(raw, header) {
-  // if no APP_SECRET is set, skip strict checking (still fine for dev)
-  if (!APP_SECRET) return true;
-  if (!header || !header.startsWith("sha256=")) return false;
+// Increase limits + capture raw bodies for ALL content types
+app.use(express.raw({ type: "*/*", limit: "10mb" }));
 
-  const sent = header.slice(7);
-  const mac = crypto.createHmac("sha256", APP_SECRET).update(raw).digest("hex");
-  try {
-    return crypto.timingSafeEqual(Buffer.from(mac, "hex"), Buffer.from(sent, "hex"));
-  } catch {
-    return false;
+// Per-request logging: everything in, nothing hidden
+app.use((req, res, next) => {
+  const t = new Date().toISOString();
+  console.log("----- INCOMING REQUEST -----");
+  console.log("time:", t);
+  console.log("method:", req.method);
+  console.log("path:", req.originalUrl);
+  console.log("query:", req.query);
+  console.log("headers:", req.headers);
+  if (req.body && req.body.length) {
+    // req.body is a Buffer because we used express.raw()
+    console.log("raw_body_len:", req.body.length);
+    // Safe toString (won’t throw on binary; may look garbled if not text/JSON)
+    console.log("raw_body_utf8:\n" + req.body.toString("utf8"));
+    // Best-effort pretty JSON preview
+    try {
+      const parsed = JSON.parse(req.body.toString("utf8"));
+      console.log("parsed_json_preview:", JSON.stringify(parsed, null, 2));
+    } catch (_) {
+      console.log("parsed_json_preview: <not JSON>");
+    }
+  } else {
+    console.log("raw_body_len: 0");
   }
-}
+  console.log("----------------------------");
+  next();
+});
 
-// GET: webhook verification handshake
+// GET /webhook — required Meta verification handshake
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
+
+  // MUST echo the challenge only when mode+token match, or Meta won’t deliver POSTs later
   if (mode === "subscribe" && token === VERIFY_TOKEN && challenge) {
-    return res.status(200).send(challenge);
+    return res.status(200).type("text/plain").send(challenge);
   }
+  // Even on failure, we log everything above. Meta expects 403 here if it doesn’t match.
   return res.status(403).send("Verification failed");
 });
 
-// POST: receive events
+// POST /webhook — accept and log EVERYTHING, never reject
 app.post("/webhook", (req, res) => {
-  const sig = req.get("X-Hub-Signature-256");
-  if (!validSig(req.rawBody, sig)) {
-    return res.status(403).send("Invalid signature");
-  }
+  // Don’t do any production-style checks; this is a test sink.
+  // Always 200 so nothing gets dropped by our server.
+  return res.status(200).send("OK");
+});
 
-  console.log("== HEADERS ==");
-  console.log(req.headers);
-  console.log("== RAW BODY ==");
-  console.log(req.rawBody.toString());
+// Catch-all: log any other routes/methods so you see typos/misconfigs
+app.all("*", (req, res) => {
+  console.log("CATCH-ALL HIT:", req.method, req.originalUrl);
+  return res.status(404).send("Not found");
+});
 
-  // IMPORTANT: respond fast so the sender doesn't retry
-  res.sendStatus(200);
+// Health check (optional)
+app.get("/healthz", (_req, res) => res.status(200).send("ok"));
+
+// Crash logging so you don’t miss failures in Render logs
+process.on("uncaughtException", (err) => {
+  console.error("uncaughtException:", err);
+});
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandledRejection:", reason);
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Listening on ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Listening on ${PORT}`);
+});
